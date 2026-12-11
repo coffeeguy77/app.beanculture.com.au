@@ -1654,6 +1654,9 @@ export default function Admin({ onExit }) {
   // section (e.g. "Breakfast") — syncs just that section's tiles and only surfaces
   // new Square items in that section's category. Omit it for the whole menu.
   async function syncBuilder(scopeSection) {
+    // Guard: if called straight from onClick, React passes the click event here.
+    // A section scope is always a string — anything else means "whole menu".
+    if (typeof scopeSection !== 'string') scopeSection = undefined;
     setSyncBusy(true);
     setSyncSection(scopeSection || '');
     setSyncMsg(scopeSection ? `Searching ${scopeSection} for new items…` : 'Syncing with Square…');
@@ -3190,7 +3193,7 @@ export default function Admin({ onExit }) {
                   </label>
                   <p className="muted" style={{ fontSize: 'var(--fs-sm)', margin: '0 0 10px' }}>Tip: tick 2+ tiles from the same product (e.g. 6oz + 12oz) in a section, then press <strong>Combine</strong> on that section to merge them into one tile with a size toggle.</p>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginBottom: 10 }}>
-                    <button className="btn ghost" disabled={syncBusy} onClick={syncBuilder} style={{ padding: '6px 12px' }}>{syncBusy ? 'Syncing…' : '🔄 Sync & find new items from Square'}</button>
+                    <button className="btn ghost" disabled={syncBusy} onClick={() => syncBuilder()} style={{ padding: '6px 12px' }}>{syncBusy ? 'Syncing…' : '🔄 Sync & find new items from Square'}</button>
                     {syncMsg && <span className="muted" style={{ fontSize: 'var(--fs-sm)' }}>{syncMsg}</span>}
                   </div>
                   {/* Found-in-Square review (whole-menu search). A section-scoped
