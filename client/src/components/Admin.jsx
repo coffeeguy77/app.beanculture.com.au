@@ -1685,76 +1685,91 @@ export default function Admin({ onExit }) {
         presetVids(p).forEach((v) => coveredBySource[p.sourceItemId].add(v));
         if (!sectionBySource[p.sourceItemId]) sectionBySource[p.sourceItemId] = p.section || 'Specials';
       }
-      let removedDead = 0, trimmed = 0;
-      // ADDITIVE ONLY: never drop or trim existing tiles here. A partial/mismatched
-      // Square read must never delete the owner's hand-built menu (this is what
-      // wiped whole categories). Existing tiles are kept exactly as-is; the loop
-      // below only APPENDS tiles for genuinely new variations. Remove a tile only
-      // by deleting it explicitly.
+      const excluded = new Set(Array.isArray(s?.builderExcludedVariationIds) ? s.builderExcludedVariationIds : []);
+      // Every variation id already on a tile anywhere, so we never suggest a dish
+      // that's already on the menu in some section.
+      const coveredVars = new Set();
+      for (const p of presets) presetVids(p).forEach((v) => v && coveredVars.add(v));
+
+      // ── SECTION search: review-only, VARIATION-aware ──────────────────────────
+      // A menu like Breakfast / Lunch is ONE Square item whose dishes are its
+      // VARIATIONS — so a "new dish" (a new burger, Mushroom, Eggs Benedict) is a
+      // new VARIATION, not a new item. For a section we therefore list the section
+      // item(s)' variations that aren't on a tile yet — new ones AND ones you'd
+      // previously removed — plus any genuinely separate new item in the section's
+      // category. Nothing is added until you tick + Add: no surprise tiles.
+      if (scopeSection) {
+        const found = []; const seen = new Set();
+        for (const id of sourceIds) {
+          const cfg = configs[id]; if (!cfg) continue;
+          for (const v of (cfg.variations || [])) {
+            if (!v || !v.id || coveredVars.has(v.id) || seen.has(v.id)) continue;
+            seen.add(v.id);
+            found.push({ kind: 'variation', sourceItemId: id, variationId: v.id, name: (v.name && v.name.trim()) || cfg.name, category: scopeSection, removed: excluded.has(v.id) });
+          }
+        }
+        // Separate new ITEMS (not variations of a tiled item) in this section's category.
+        const scopeCats = new Set();
+        for (const p of scopePresets) { const ap = products.find((x) => x.id === p.sourceItemId); (ap?.categories || (ap?.category ? [ap.category] : [])).forEach((c) => c && scopeCats.add(c.toLowerCase())); }
+        for (const ap of products) for (const c of (ap.categories || [])) if (c && c.toLowerCase() === scopeSection.toLowerCase()) scopeCats.add(c.toLowerCase());
+        const tiledIds = new Set(presets.map((p) => p.sourceItemId).filter(Boolean));
+        for (const ap of products) {
+          if (!ap || !ap.id || tiledIds.has(ap.id) || seen.has(ap.id)) continue;
+          if (![...(ap.categories || (ap.category ? [ap.category] : []))].some((c) => c && scopeCats.has(String(c).toLowerCase()))) continue;
+          seen.add(ap.id);
+          found.push({ kind: 'item', itemId: ap.id, name: ap.name, category: scopeSection, updatedAt: ap.updatedAt || null });
+        }
+        setNewFound(found);
+        setFoundSection(scopeSection);
+        setNewSel(new Set());
+        setShowAllFound(false);
+        setSyncMsg(found.length
+          ? `Found ${found.length} in ${scopeSection} not on your menu yet — tick the ones to add.`
+          : `Nothing new in ${scopeSection} — every Square dish in it is already on your menu.`);
+        return;
+      }
+
+      // ── WHOLE-MENU sync: original additive auto-add of new variations ─────────
+      // ADDITIVE ONLY: never drop or trim existing tiles here — a partial Square
+      // read must never delete the owner's hand-built menu. Only APPEND new ones.
       const reconciled = presets.map((p) => p);
-      // A product you've already combined (size toggle) auto-absorbs its new
-      // sizes; everything else adds as a separate tile.
+      // A product you've already combined (size toggle) auto-absorbs its new sizes.
       const combinedForSource = {};
       for (const p of reconciled) if (isCombined(p) && !combinedForSource[p.sourceItemId]) combinedForSource[p.sourceItemId] = p;
-      // Variations the owner has deliberately deleted — never auto-re-add these.
-      const excluded = new Set(Array.isArray(s?.builderExcludedVariationIds) ? s.builderExcludedVariationIds : []);
       const added = []; let extended = 0; let skippedExcluded = 0;
       for (const id of sourceIds) {
         const cfg = configs[id]; if (!cfg) continue;
         const covered = coveredBySource[id] || new Set();
         for (const v of cfg.variations) {
           if (covered.has(v.id)) continue;
-          if (excluded.has(v.id)) { skippedExcluded++; continue; } // owner deleted this — leave it out
+          if (excluded.has(v.id)) { skippedExcluded++; continue; }
           covered.add(v.id);
           const combo = combinedForSource[id];
           if (combo) { combo.variationIds = [...presetVids(combo), v.id]; combo.variationId = combo.variationIds[0]; extended++; }
-          else { reconciled.push({ id: newPresetId(), name: v.name || cfg.name, section: scopeSection || sectionBySource[id] || 'Specials', sourceItemId: id, variationId: v.id, groups: {}, showImages: true }); added.push(v.name || cfg.name); }
+          else { reconciled.push({ id: newPresetId(), name: v.name || cfg.name, section: sectionBySource[id] || 'Specials', sourceItemId: id, variationId: v.id, groups: {}, showImages: true }); added.push(v.name || cfg.name); }
         }
       }
-      // Self-heal: a variation that's now covered by a tile again is no longer
-      // "excluded" (so a rebuilt tile sticks and stays syncable).
       const coveredNow = new Set();
       for (const p of reconciled) presetVids(p).forEach((v) => coveredNow.add(v));
       const nextExcluded = [...excluded].filter((v) => !coveredNow.has(v));
       set({ presets: reconciled, builderExcludedVariationIds: nextExcluded });
 
-      // ── Find new items: surface Square items that aren't on the menu as tiles ──
-      // The loop above only touches products that are ALREADY tiles. This scan
-      // finds everything else — a brand-new dish, in ANY category — sorted
-      // newest-changed first so the one you just added is right at the top. It
-      // only SURFACES them; nothing is added until you tick + Add. (Items you
-      // show through a category rather than a tile appear here too — just leave
-      // those unticked.)
+      // Also surface untiled whole ITEMS (any category), newest-changed first.
       const tiledSourceIds = new Set(reconciled.map((p) => p.sourceItemId).filter(Boolean));
-      // When scoped to a section, only surface items in THAT section's category:
-      // the categories its existing tiles draw from, plus any Square category whose
-      // name matches the section (so a brand-new section/category still works).
-      let scopeCats = null;
-      if (scopeSection) {
-        scopeCats = new Set();
-        for (const p of scopePresets) {
-          const ap = products.find((x) => x.id === p.sourceItemId);
-          (ap?.categories || (ap?.category ? [ap.category] : [])).forEach((c) => c && scopeCats.add(c.toLowerCase()));
-        }
-        for (const ap of products) for (const c of (ap.categories || [])) if (c && c.toLowerCase() === scopeSection.toLowerCase()) scopeCats.add(c.toLowerCase());
-      }
       const found = products
         .filter((ap) => ap && ap.id && !tiledSourceIds.has(ap.id))
-        .filter((ap) => !scopeCats || (ap.categories || [ap.category]).some((c) => c && scopeCats.has(String(c).toLowerCase())))
-        .map((ap) => ({ itemId: ap.id, name: ap.name, category: (ap.categories || [])[0] || ap.category || '', updatedAt: ap.updatedAt || null }))
+        .map((ap) => ({ kind: 'item', itemId: ap.id, name: ap.name, category: (ap.categories || [])[0] || ap.category || '', updatedAt: ap.updatedAt || null }))
         .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
       setNewFound(found);
-      setFoundSection(scopeSection || null);
-      setNewSel(new Set());     // start with NOTHING ticked — you opt in
+      setFoundSection(null);
+      setNewSel(new Set());
       setShowAllFound(false);
 
       const parts = [added.length ? `added ${added.length} new tile(s) (${added.slice(0, 4).join(', ')}${added.length > 4 ? '…' : ''})` : 'no new tiles'];
       if (extended) parts.push(`added ${extended} new size(s) to combined tile(s)`);
-      if (removedDead) parts.push(`removed ${removedDead} tile(s) whose variation was deleted`);
-      if (trimmed) parts.push(`trimmed ${trimmed} combined tile(s)`);
       if (skippedExcluded) parts.push(`left out ${skippedExcluded} tile(s) you'd deleted`);
-      if (found.length) parts.push(`found ${found.length} item(s)/size(s) in Square not on your menu — review below`);
-      setSyncMsg(`Sync: ${parts.join('; ')}. Prices update automatically. Press Save changes to keep new/removed tiles.`);
+      if (found.length) parts.push(`found ${found.length} item(s) in Square not on your menu — review below`);
+      setSyncMsg(`Sync: ${parts.join('; ')}. Prices update automatically. Press Save changes to keep new tiles.`);
     } catch (e) {
       setSyncMsg('Sync failed: ' + (e.message || 'unknown error'));
     } finally { setSyncBusy(false); setSyncSection(''); }
@@ -1763,22 +1778,33 @@ export default function Admin({ onExit }) {
   // tile per variation; a previously-removed size becomes its single tile (and is
   // taken off the excluded list so it stays syncable). Additive only; the owner
   // still presses Save changes to keep them.
+  // One stable key per found entry: a variation is 'v:<id>', a whole item 'i:<id>'.
+  const foundKey = (f) => (f && f.kind === 'variation') ? 'v:' + f.variationId : 'i:' + (f && f.itemId);
   async function addFoundSelected() {
     setAddFoundBusy(true);
     try {
-      const made = [];
+      const made = []; const unexclude = [];
       for (const f of newFound) {
-        if (!newSel.has(f.itemId)) continue;
-        const cfg = await ensureItemConfig(f.itemId);
-        if (!cfg || !cfg.variations.length) continue;
-        const multi = cfg.variations.length > 1;
-        for (const v of cfg.variations) {
-          const nm = (v.name && v.name.trim()) ? (multi && !v.name.toLowerCase().includes(cfg.name.toLowerCase()) ? `${cfg.name} ${v.name}` : v.name) : cfg.name;
-          made.push({ id: newPresetId(), name: nm, section: foundSection || f.category || 'Specials', sourceItemId: f.itemId, variationId: v.id, groups: {}, showImages: true });
+        if (!newSel.has(foundKey(f))) continue;
+        if (f.kind === 'variation') {
+          // A single dish (variation) → one tile locked to it. If it was a dish
+          // you'd previously removed, adding it back also clears the exclusion
+          // so a whole-menu sync won't fight you over it.
+          made.push({ id: newPresetId(), name: f.name || 'Item', section: foundSection || f.category || 'Specials', sourceItemId: f.sourceItemId, variationId: f.variationId, groups: {}, showImages: true });
+          if (f.removed && f.variationId) unexclude.push(f.variationId);
+        } else {
+          const cfg = await ensureItemConfig(f.itemId);
+          if (!cfg || !cfg.variations.length) continue;
+          const multi = cfg.variations.length > 1;
+          for (const v of cfg.variations) {
+            const nm = (v.name && v.name.trim()) ? (multi && !v.name.toLowerCase().includes(cfg.name.toLowerCase()) ? `${cfg.name} ${v.name}` : v.name) : cfg.name;
+            made.push({ id: newPresetId(), name: nm, section: foundSection || f.category || 'Specials', sourceItemId: f.itemId, variationId: v.id, groups: {}, showImages: true });
+          }
         }
       }
       if (made.length) setPresets((list) => [...list, ...made]);
-      setNewFound((list) => list.filter((f) => !newSel.has(f.itemId)));
+      if (unexclude.length) set({ builderExcludedVariationIds: (Array.isArray(s?.builderExcludedVariationIds) ? s.builderExcludedVariationIds : []).filter((x) => !unexclude.includes(x)) });
+      setNewFound((list) => list.filter((f) => !newSel.has(foundKey(f))));
       setNewSel(new Set());
       setSyncMsg(`Added ${made.length} tile(s). Press Save changes to keep them.`);
     } catch (e) {
@@ -1790,23 +1816,25 @@ export default function Admin({ onExit }) {
   function renderFoundPanel() {
     if (!newFound.length) return null;
     const title = foundSection
-      ? `🆕 New in ${foundSection} — not on your menu yet (${newFound.length})`
+      ? `🆕 ${foundSection} dishes not on your menu yet (${newFound.length})`
       : `🆕 Found in Square — not on your menu as tiles (${newFound.length})`;
     return (
       <div style={{ border: '1px solid var(--accent)', borderRadius: 12, padding: 10, margin: '0 0 12px', background: 'var(--brand-soft)' }}>
         <div style={{ fontWeight: 700, fontSize: 'var(--fs-base)', marginBottom: 4 }}>{title}</div>
-        <p className="muted" style={{ fontSize: 'var(--fs-sm)', marginTop: 0 }}>Newest change first, so a brand-new item is at the top. Tick what you want and press <strong>Add selected</strong> — each becomes a tile per size{foundSection ? ` in ${foundSection}` : ''}. Nothing is added until you do, and <strong>Save changes</strong> keeps it.{foundSection ? '' : ' (Items you show through a category also appear here; just leave those unticked.)'}</p>
+        <p className="muted" style={{ fontSize: 'var(--fs-sm)', marginTop: 0 }}>{foundSection
+          ? <>Every dish on this section's Square item that isn't on your menu yet — new ones and ones you'd removed. Tick what you want and press <strong>Add selected</strong> — each becomes a tile in {foundSection}. Nothing is added until you do, and <strong>Save changes</strong> keeps it.</>
+          : <>Newest change first, so a brand-new item is at the top. Tick what you want and press <strong>Add selected</strong> — each becomes a tile per size. Nothing is added until you do, and <strong>Save changes</strong> keeps it. (Items you show through a category also appear here; just leave those unticked.)</>}</p>
         <div style={{ display: 'flex', gap: 12, marginBottom: 6, flexWrap: 'wrap' }}>
-          <button className="link" style={{ fontSize: 'var(--fs-sm)' }} onClick={() => setNewSel(new Set(newFound.map((f) => f.itemId)))}>Select all</button>
+          <button className="link" style={{ fontSize: 'var(--fs-sm)' }} onClick={() => setNewSel(new Set(newFound.map(foundKey)))}>Select all</button>
           <button className="link" style={{ fontSize: 'var(--fs-sm)' }} onClick={() => setNewSel(new Set())}>Unselect all</button>
         </div>
         <div style={{ display: 'grid', gap: 4, maxHeight: 260, overflowY: 'auto', margin: '0 0 8px' }}>
-          {(showAllFound ? newFound : newFound.slice(0, 15)).map((f) => (
-            <label key={f.itemId} style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 'var(--fs-sm)', cursor: 'pointer' }}>
-              <input type="checkbox" checked={newSel.has(f.itemId)} onChange={() => setNewSel((prev) => { const n = new Set(prev); n.has(f.itemId) ? n.delete(f.itemId) : n.add(f.itemId); return n; })} />
-              <span>{f.name}{f.category ? <span className="muted"> · {f.category}</span> : null}{f.updatedAt ? <span className="muted"> · {(() => { try { return new Date(f.updatedAt).toLocaleDateString('en-AU', { day: 'numeric', month: 'short' }); } catch { return ''; } })()}</span> : null}</span>
+          {(showAllFound ? newFound : newFound.slice(0, 15)).map((f) => { const k = foundKey(f); return (
+            <label key={k} style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 'var(--fs-sm)', cursor: 'pointer' }}>
+              <input type="checkbox" checked={newSel.has(k)} onChange={() => setNewSel((prev) => { const n = new Set(prev); n.has(k) ? n.delete(k) : n.add(k); return n; })} />
+              <span>{f.name}{f.removed ? <span className="muted" style={{ color: 'var(--accent)' }}> · previously removed</span> : null}{(!f.removed && f.category && !foundSection) ? <span className="muted"> · {f.category}</span> : null}{f.updatedAt ? <span className="muted"> · {(() => { try { return new Date(f.updatedAt).toLocaleDateString('en-AU', { day: 'numeric', month: 'short' }); } catch { return ''; } })()}</span> : null}</span>
             </label>
-          ))}
+          ); })}
         </div>
         {!showAllFound && newFound.length > 15 && (
           <button className="link" style={{ fontSize: 'var(--fs-sm)', display: 'block', marginBottom: 8 }} onClick={() => setShowAllFound(true)}>Show all {newFound.length}…</button>
