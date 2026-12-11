@@ -1022,6 +1022,7 @@ async function getAllProducts() {
       image: imageId ? images.get(imageId) || null : null,
       category: categoryNames[0] || '',
       categories: categoryNames,
+      updatedAt: item.updated_at || null,  // so the builder can surface newest-changed items first
     });
   }
   out.sort((a, b) => (a.category || '').localeCompare(b.category || '') || a.name.localeCompare(b.name));
