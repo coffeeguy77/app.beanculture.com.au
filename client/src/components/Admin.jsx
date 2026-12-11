@@ -306,6 +306,9 @@ export default function Admin({ onExit }) {
   const [genSelected, setGenSelected] = useState(() => new Set()); // quick-generate: multi-select item ids
   const [combineSel, setCombineSel] = useState(() => new Set()); // preset ids selected to combine
   const [syncBusy, setSyncBusy] = useState(false); // product-builder sync running
+  const [newFound, setNewFound] = useState([]);    // items/sizes in Square not on the menu yet (sync "find new items")
+  const [newSel, setNewSel] = useState(() => new Set()); // which found entries are ticked to add
+  const [addFoundBusy, setAddFoundBusy] = useState(false);
   const [genSection, setGenSection] = useState('Breakfast'); // quick-generate: target section
   const [genBusy, setGenBusy] = useState(false);
   const [menuSub, setMenuSub] = useState('categories'); // Menu tab sub-section
@@ -1648,6 +1651,13 @@ export default function Admin({ onExit }) {
     setSyncBusy(true);
     setSyncMsg('Syncing with Square…');
     try {
+      // Re-pull the whole Square catalogue fresh, so items added AFTER this admin
+      // page was opened are still seen by the "find new items" scan below.
+      let products = allProducts;
+      try {
+        const pr = await fetch(`/api/admin/products?pass=${encodeURIComponent(pass)}`);
+        if (pr.ok) { const pd = await pr.json(); if (Array.isArray(pd.products)) { products = pd.products; setAllProducts(products); } }
+      } catch { /* fall back to the already-loaded list */ }
       const sourceIds = [...new Set(presets.map((p) => p.sourceItemId).filter(Boolean))];
       const configs = {};
       // Fetch FRESH from Square (bypass the cached configs) so newly-added
@@ -1698,15 +1708,87 @@ export default function Admin({ onExit }) {
       for (const p of reconciled) presetVids(p).forEach((v) => coveredNow.add(v));
       const nextExcluded = [...excluded].filter((v) => !coveredNow.has(v));
       set({ presets: reconciled, builderExcludedVariationIds: nextExcluded });
+
+      // ── Find new items: surface anything in Square that isn't on the menu yet ──
+      // The loop above only touches products that are ALREADY tiles. This scan
+      // also finds (a) whole items you haven't added as a tile at all, and (b)
+      // sizes you'd previously removed — so a brand-new dish, or a single product
+      // that just gained extra variations, gets caught even when it isn't a tile.
+      // It only SURFACES them for review; nothing is added until you tick + Add.
+      const tiledSourceIds = new Set(reconciled.map((p) => p.sourceItemId).filter(Boolean));
+      // Categories you're actively building (have at least one tile), so we don't
+      // list, say, every coffee you show through a category rather than a tile.
+      const activeCats = new Set();
+      for (const p of reconciled) {
+        const ap = products.find((x) => x.id === p.sourceItemId);
+        (ap?.categories || (ap?.category ? [ap.category] : [])).forEach((c) => c && activeCats.add(c));
+      }
+      const found = [];
+      for (const ap of products) {
+        if (tiledSourceIds.has(ap.id)) continue;                 // already a tile
+        const cats = ap.categories || (ap.category ? [ap.category] : []);
+        const cat = cats.find((c) => activeCats.has(c));
+        if (!cat) continue;                                      // outside the menus you build with tiles
+        found.push({ kind: 'item', itemId: ap.id, name: ap.name, category: cat });
+      }
+      // Sizes on an existing tiled product that you'd previously removed — offer
+      // to put them back (the normal sync deliberately leaves these out).
+      for (const id of sourceIds) {
+        const cfg = configs[id]; if (!cfg) continue;
+        for (const v of cfg.variations) {
+          if (coveredNow.has(v.id)) continue;
+          if (!nextExcluded.includes(v.id)) continue;
+          found.push({ kind: 'variation', itemId: id, variationId: v.id, name: `${cfg.name} · ${v.name || ''}`.trim(), category: sectionBySource[id] || 'Specials' });
+        }
+      }
+      setNewFound(found);
+      setNewSel(new Set(found.map((f) => (f.kind === 'item' ? 'i:' + f.itemId : 'v:' + f.variationId))));
+
       const parts = [added.length ? `added ${added.length} new tile(s) (${added.slice(0, 4).join(', ')}${added.length > 4 ? '…' : ''})` : 'no new tiles'];
       if (extended) parts.push(`added ${extended} new size(s) to combined tile(s)`);
       if (removedDead) parts.push(`removed ${removedDead} tile(s) whose variation was deleted`);
       if (trimmed) parts.push(`trimmed ${trimmed} combined tile(s)`);
       if (skippedExcluded) parts.push(`left out ${skippedExcluded} tile(s) you'd deleted`);
+      if (found.length) parts.push(`found ${found.length} item(s)/size(s) in Square not on your menu — review below`);
       setSyncMsg(`Sync: ${parts.join('; ')}. Prices update automatically. Press Save changes to keep new/removed tiles.`);
     } catch (e) {
       setSyncMsg('Sync failed: ' + (e.message || 'unknown error'));
     } finally { setSyncBusy(false); }
+  }
+  // Add the ticked "found in Square" entries as tiles — a whole item becomes one
+  // tile per variation; a previously-removed size becomes its single tile (and is
+  // taken off the excluded list so it stays syncable). Additive only; the owner
+  // still presses Save changes to keep them.
+  async function addFoundSelected() {
+    setAddFoundBusy(true);
+    try {
+      const made = [];
+      const unexclude = [];
+      for (const f of newFound) {
+        const key = f.kind === 'item' ? 'i:' + f.itemId : 'v:' + f.variationId;
+        if (!newSel.has(key)) continue;
+        if (f.kind === 'variation') {
+          const cfg = itemConfigs[f.itemId] || await ensureItemConfig(f.itemId);
+          const v = cfg && cfg.variations.find((x) => x.id === f.variationId);
+          made.push({ id: newPresetId(), name: (v && v.name) || (cfg && cfg.name) || f.name, section: f.category || 'Specials', sourceItemId: f.itemId, variationId: f.variationId, groups: {}, showImages: true });
+          unexclude.push(f.variationId);
+        } else {
+          const cfg = await ensureItemConfig(f.itemId);
+          if (!cfg || !cfg.variations.length) continue;
+          const multi = cfg.variations.length > 1;
+          for (const v of cfg.variations) {
+            const nm = (v.name && v.name.trim()) ? (multi && !v.name.toLowerCase().includes(cfg.name.toLowerCase()) ? `${cfg.name} ${v.name}` : v.name) : cfg.name;
+            made.push({ id: newPresetId(), name: nm, section: f.category || 'Specials', sourceItemId: f.itemId, variationId: v.id, groups: {}, showImages: true });
+          }
+        }
+      }
+      if (made.length) setPresets((list) => [...list, ...made]);
+      if (unexclude.length) set({ builderExcludedVariationIds: (s?.builderExcludedVariationIds || []).filter((x) => !unexclude.includes(x)) });
+      setNewFound((list) => list.filter((f) => !newSel.has(f.kind === 'item' ? 'i:' + f.itemId : 'v:' + f.variationId)));
+      setSyncMsg(`Added ${made.length} tile(s). Press Save changes to keep them.`);
+    } catch (e) {
+      setSyncMsg('Could not add: ' + (e.message || 'unknown error'));
+    } finally { setAddFoundBusy(false); }
   }
   // Toggle which variations a combined tile offers.
   const toggleVariationId = (pid, vid) => setPresets((list) => list.map((p) => {
@@ -3052,9 +3134,31 @@ export default function Admin({ onExit }) {
                   </label>
                   <p className="muted" style={{ fontSize: 'var(--fs-sm)', margin: '0 0 10px' }}>Tip: tick 2+ tiles from the same product (e.g. 6oz + 12oz) in a section, then press <strong>Combine</strong> on that section to merge them into one tile with a size toggle.</p>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginBottom: 10 }}>
-                    <button className="btn ghost" disabled={syncBusy} onClick={syncBuilder} style={{ padding: '6px 12px' }}>{syncBusy ? 'Syncing…' : '🔄 Sync new variations from Square'}</button>
+                    <button className="btn ghost" disabled={syncBusy} onClick={syncBuilder} style={{ padding: '6px 12px' }}>{syncBusy ? 'Syncing…' : '🔄 Sync & find new items from Square'}</button>
                     {syncMsg && <span className="muted" style={{ fontSize: 'var(--fs-sm)' }}>{syncMsg}</span>}
                   </div>
+                  {/* Found-in-Square review: items/sizes not on the menu yet. */}
+                  {newFound.length > 0 && (
+                    <div style={{ border: '1px solid var(--accent)', borderRadius: 12, padding: 10, margin: '0 0 12px', background: 'var(--brand-soft)' }}>
+                      <div style={{ fontWeight: 700, fontSize: 'var(--fs-base)', marginBottom: 4 }}>🆕 Found in Square — not on your menu yet ({newFound.length})</div>
+                      <p className="muted" style={{ fontSize: 'var(--fs-sm)', marginTop: 0 }}>Tick the ones you want and press <strong>Add selected</strong>. Each whole item becomes a tile per size; nothing is added until you press it, and <strong>Save changes</strong> keeps them.</p>
+                      <div style={{ display: 'grid', gap: 4, maxHeight: 240, overflowY: 'auto', margin: '0 0 8px' }}>
+                        {newFound.map((f) => {
+                          const key = f.kind === 'item' ? 'i:' + f.itemId : 'v:' + f.variationId;
+                          return (
+                            <label key={key} style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 'var(--fs-sm)', cursor: 'pointer' }}>
+                              <input type="checkbox" checked={newSel.has(key)} onChange={() => setNewSel((prev) => { const n = new Set(prev); n.has(key) ? n.delete(key) : n.add(key); return n; })} />
+                              <span>{f.name}{f.category ? <span className="muted"> · {f.category}</span> : null}{f.kind === 'variation' ? <span className="muted"> (previously removed)</span> : null}</span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                        <button className="btn" disabled={addFoundBusy || newSel.size === 0} onClick={addFoundSelected} style={{ padding: '6px 12px' }}>{addFoundBusy ? 'Adding…' : `Add selected (${newSel.size})`}</button>
+                        <button className="btn ghost" disabled={addFoundBusy} onClick={() => { setNewFound([]); setNewSel(new Set()); }} style={{ padding: '6px 12px' }}>Dismiss</button>
+                      </div>
+                    </div>
+                  )}
                   {/* Quick generate: one tile per variation */}
                   <div style={{ border: '1px dashed var(--accent)', borderRadius: 12, padding: 10, marginBottom: 12, background: 'var(--brand-soft)' }}>
                     <div style={{ fontWeight: 700, fontSize: 'var(--fs-base)', marginBottom: 6 }}>⚡ Quick generate — a tile per variation</div>
