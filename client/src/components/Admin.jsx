@@ -310,6 +310,8 @@ export default function Admin({ onExit }) {
   const [newSel, setNewSel] = useState(() => new Set()); // which found entries are ticked to add
   const [addFoundBusy, setAddFoundBusy] = useState(false);
   const [showAllFound, setShowAllFound] = useState(false); // show the full found list vs the newest few
+  const [foundSection, setFoundSection] = useState(null);  // which section's results the panel shows (null = whole menu)
+  const [syncSection, setSyncSection] = useState('');      // section currently being searched ('' = whole menu)
   const [genSection, setGenSection] = useState('Breakfast'); // quick-generate: target section
   const [genBusy, setGenBusy] = useState(false);
   const [menuSub, setMenuSub] = useState('categories'); // Menu tab sub-section
@@ -1648,9 +1650,13 @@ export default function Admin({ onExit }) {
   };
   // Sync the product builder with Square: add tiles for newly-added variations,
   // drop variations that were deleted (prices are already live from Square).
-  async function syncBuilder() {
+  // scopeSection (optional): limit the sync + "find new items" to ONE menu
+  // section (e.g. "Breakfast") — syncs just that section's tiles and only surfaces
+  // new Square items in that section's category. Omit it for the whole menu.
+  async function syncBuilder(scopeSection) {
     setSyncBusy(true);
-    setSyncMsg('Syncing with Square…');
+    setSyncSection(scopeSection || '');
+    setSyncMsg(scopeSection ? `Searching ${scopeSection} for new items…` : 'Syncing with Square…');
     try {
       // Re-pull the whole Square catalogue fresh, so items added AFTER this admin
       // page was opened are still seen by the "find new items" scan below.
@@ -1659,7 +1665,9 @@ export default function Admin({ onExit }) {
         const pr = await fetch(`/api/admin/products?pass=${encodeURIComponent(pass)}`);
         if (pr.ok) { const pd = await pr.json(); if (Array.isArray(pd.products)) { products = pd.products; setAllProducts(products); } }
       } catch { /* fall back to the already-loaded list */ }
-      const sourceIds = [...new Set(presets.map((p) => p.sourceItemId).filter(Boolean))];
+      const sectKey = (p) => ((p.section || '').trim() || '(no section)');
+      const scopePresets = scopeSection ? presets.filter((p) => sectKey(p) === scopeSection) : presets;
+      const sourceIds = [...new Set(scopePresets.map((p) => p.sourceItemId).filter(Boolean))];
       const configs = {};
       // Fetch FRESH from Square (bypass the cached configs) so newly-added
       // variations are seen; also refresh the cache for the editors.
@@ -1700,7 +1708,7 @@ export default function Admin({ onExit }) {
           covered.add(v.id);
           const combo = combinedForSource[id];
           if (combo) { combo.variationIds = [...presetVids(combo), v.id]; combo.variationId = combo.variationIds[0]; extended++; }
-          else { reconciled.push({ id: newPresetId(), name: v.name || cfg.name, section: sectionBySource[id] || 'Specials', sourceItemId: id, variationId: v.id, groups: {}, showImages: true }); added.push(v.name || cfg.name); }
+          else { reconciled.push({ id: newPresetId(), name: v.name || cfg.name, section: scopeSection || sectionBySource[id] || 'Specials', sourceItemId: id, variationId: v.id, groups: {}, showImages: true }); added.push(v.name || cfg.name); }
         }
       }
       // Self-heal: a variation that's now covered by a tile again is no longer
@@ -1718,11 +1726,25 @@ export default function Admin({ onExit }) {
       // show through a category rather than a tile appear here too — just leave
       // those unticked.)
       const tiledSourceIds = new Set(reconciled.map((p) => p.sourceItemId).filter(Boolean));
+      // When scoped to a section, only surface items in THAT section's category:
+      // the categories its existing tiles draw from, plus any Square category whose
+      // name matches the section (so a brand-new section/category still works).
+      let scopeCats = null;
+      if (scopeSection) {
+        scopeCats = new Set();
+        for (const p of scopePresets) {
+          const ap = products.find((x) => x.id === p.sourceItemId);
+          (ap?.categories || (ap?.category ? [ap.category] : [])).forEach((c) => c && scopeCats.add(c.toLowerCase()));
+        }
+        for (const ap of products) for (const c of (ap.categories || [])) if (c && c.toLowerCase() === scopeSection.toLowerCase()) scopeCats.add(c.toLowerCase());
+      }
       const found = products
         .filter((ap) => ap && ap.id && !tiledSourceIds.has(ap.id))
+        .filter((ap) => !scopeCats || (ap.categories || [ap.category]).some((c) => c && scopeCats.has(String(c).toLowerCase())))
         .map((ap) => ({ itemId: ap.id, name: ap.name, category: (ap.categories || [])[0] || ap.category || '', updatedAt: ap.updatedAt || null }))
         .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
       setNewFound(found);
+      setFoundSection(scopeSection || null);
       setNewSel(new Set());     // start with NOTHING ticked — you opt in
       setShowAllFound(false);
 
@@ -1735,7 +1757,7 @@ export default function Admin({ onExit }) {
       setSyncMsg(`Sync: ${parts.join('; ')}. Prices update automatically. Press Save changes to keep new/removed tiles.`);
     } catch (e) {
       setSyncMsg('Sync failed: ' + (e.message || 'unknown error'));
-    } finally { setSyncBusy(false); }
+    } finally { setSyncBusy(false); setSyncSection(''); }
   }
   // Add the ticked "found in Square" entries as tiles — a whole item becomes one
   // tile per variation; a previously-removed size becomes its single tile (and is
@@ -1752,7 +1774,7 @@ export default function Admin({ onExit }) {
         const multi = cfg.variations.length > 1;
         for (const v of cfg.variations) {
           const nm = (v.name && v.name.trim()) ? (multi && !v.name.toLowerCase().includes(cfg.name.toLowerCase()) ? `${cfg.name} ${v.name}` : v.name) : cfg.name;
-          made.push({ id: newPresetId(), name: nm, section: f.category || 'Specials', sourceItemId: f.itemId, variationId: v.id, groups: {}, showImages: true });
+          made.push({ id: newPresetId(), name: nm, section: foundSection || f.category || 'Specials', sourceItemId: f.itemId, variationId: v.id, groups: {}, showImages: true });
         }
       }
       if (made.length) setPresets((list) => [...list, ...made]);
@@ -1762,6 +1784,39 @@ export default function Admin({ onExit }) {
     } catch (e) {
       setSyncMsg('Could not add: ' + (e.message || 'unknown error'));
     } finally { setAddFoundBusy(false); }
+  }
+  // The "found in Square" review list — rendered either under the global sync
+  // button (whole menu) or under a single section header (scoped search).
+  function renderFoundPanel() {
+    if (!newFound.length) return null;
+    const title = foundSection
+      ? `🆕 New in ${foundSection} — not on your menu yet (${newFound.length})`
+      : `🆕 Found in Square — not on your menu as tiles (${newFound.length})`;
+    return (
+      <div style={{ border: '1px solid var(--accent)', borderRadius: 12, padding: 10, margin: '0 0 12px', background: 'var(--brand-soft)' }}>
+        <div style={{ fontWeight: 700, fontSize: 'var(--fs-base)', marginBottom: 4 }}>{title}</div>
+        <p className="muted" style={{ fontSize: 'var(--fs-sm)', marginTop: 0 }}>Newest change first, so a brand-new item is at the top. Tick what you want and press <strong>Add selected</strong> — each becomes a tile per size{foundSection ? ` in ${foundSection}` : ''}. Nothing is added until you do, and <strong>Save changes</strong> keeps it.{foundSection ? '' : ' (Items you show through a category also appear here; just leave those unticked.)'}</p>
+        <div style={{ display: 'flex', gap: 12, marginBottom: 6, flexWrap: 'wrap' }}>
+          <button className="link" style={{ fontSize: 'var(--fs-sm)' }} onClick={() => setNewSel(new Set(newFound.map((f) => f.itemId)))}>Select all</button>
+          <button className="link" style={{ fontSize: 'var(--fs-sm)' }} onClick={() => setNewSel(new Set())}>Unselect all</button>
+        </div>
+        <div style={{ display: 'grid', gap: 4, maxHeight: 260, overflowY: 'auto', margin: '0 0 8px' }}>
+          {(showAllFound ? newFound : newFound.slice(0, 15)).map((f) => (
+            <label key={f.itemId} style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 'var(--fs-sm)', cursor: 'pointer' }}>
+              <input type="checkbox" checked={newSel.has(f.itemId)} onChange={() => setNewSel((prev) => { const n = new Set(prev); n.has(f.itemId) ? n.delete(f.itemId) : n.add(f.itemId); return n; })} />
+              <span>{f.name}{f.category ? <span className="muted"> · {f.category}</span> : null}{f.updatedAt ? <span className="muted"> · {(() => { try { return new Date(f.updatedAt).toLocaleDateString('en-AU', { day: 'numeric', month: 'short' }); } catch { return ''; } })()}</span> : null}</span>
+            </label>
+          ))}
+        </div>
+        {!showAllFound && newFound.length > 15 && (
+          <button className="link" style={{ fontSize: 'var(--fs-sm)', display: 'block', marginBottom: 8 }} onClick={() => setShowAllFound(true)}>Show all {newFound.length}…</button>
+        )}
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <button className="btn" disabled={addFoundBusy || newSel.size === 0} onClick={addFoundSelected} style={{ padding: '6px 12px' }}>{addFoundBusy ? 'Adding…' : `Add selected (${newSel.size})`}</button>
+          <button className="btn ghost" disabled={addFoundBusy} onClick={() => { setNewFound([]); setNewSel(new Set()); setFoundSection(null); }} style={{ padding: '6px 12px' }}>Dismiss</button>
+        </div>
+      </div>
+    );
   }
   // Toggle which variations a combined tile offers.
   const toggleVariationId = (pid, vid) => setPresets((list) => list.map((p) => {
@@ -3110,32 +3165,9 @@ export default function Admin({ onExit }) {
                     <button className="btn ghost" disabled={syncBusy} onClick={syncBuilder} style={{ padding: '6px 12px' }}>{syncBusy ? 'Syncing…' : '🔄 Sync & find new items from Square'}</button>
                     {syncMsg && <span className="muted" style={{ fontSize: 'var(--fs-sm)' }}>{syncMsg}</span>}
                   </div>
-                  {/* Found-in-Square review: items not on the menu as tiles, newest first. */}
-                  {newFound.length > 0 && (
-                    <div style={{ border: '1px solid var(--accent)', borderRadius: 12, padding: 10, margin: '0 0 12px', background: 'var(--brand-soft)' }}>
-                      <div style={{ fontWeight: 700, fontSize: 'var(--fs-base)', marginBottom: 4 }}>🆕 Found in Square — not on your menu as tiles ({newFound.length})</div>
-                      <p className="muted" style={{ fontSize: 'var(--fs-sm)', marginTop: 0 }}>Newest change first, so a brand-new item is at the top. Tick what you want and press <strong>Add selected</strong> — each becomes a tile per size. Nothing is added until you do, and <strong>Save changes</strong> keeps it. (Items you show through a category also appear here; just leave those unticked.)</p>
-                      <div style={{ display: 'flex', gap: 12, marginBottom: 6, flexWrap: 'wrap' }}>
-                        <button className="link" style={{ fontSize: 'var(--fs-sm)' }} onClick={() => setNewSel(new Set(newFound.map((f) => f.itemId)))}>Select all</button>
-                        <button className="link" style={{ fontSize: 'var(--fs-sm)' }} onClick={() => setNewSel(new Set())}>Unselect all</button>
-                      </div>
-                      <div style={{ display: 'grid', gap: 4, maxHeight: 260, overflowY: 'auto', margin: '0 0 8px' }}>
-                        {(showAllFound ? newFound : newFound.slice(0, 15)).map((f) => (
-                          <label key={f.itemId} style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 'var(--fs-sm)', cursor: 'pointer' }}>
-                            <input type="checkbox" checked={newSel.has(f.itemId)} onChange={() => setNewSel((prev) => { const n = new Set(prev); n.has(f.itemId) ? n.delete(f.itemId) : n.add(f.itemId); return n; })} />
-                            <span>{f.name}{f.category ? <span className="muted"> · {f.category}</span> : null}{f.updatedAt ? <span className="muted"> · {(() => { try { return new Date(f.updatedAt).toLocaleDateString('en-AU', { day: 'numeric', month: 'short' }); } catch { return ''; } })()}</span> : null}</span>
-                          </label>
-                        ))}
-                      </div>
-                      {!showAllFound && newFound.length > 15 && (
-                        <button className="link" style={{ fontSize: 'var(--fs-sm)', display: 'block', marginBottom: 8 }} onClick={() => setShowAllFound(true)}>Show all {newFound.length}…</button>
-                      )}
-                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                        <button className="btn" disabled={addFoundBusy || newSel.size === 0} onClick={addFoundSelected} style={{ padding: '6px 12px' }}>{addFoundBusy ? 'Adding…' : `Add selected (${newSel.size})`}</button>
-                        <button className="btn ghost" disabled={addFoundBusy} onClick={() => { setNewFound([]); setNewSel(new Set()); }} style={{ padding: '6px 12px' }}>Dismiss</button>
-                      </div>
-                    </div>
-                  )}
+                  {/* Found-in-Square review (whole-menu search). A section-scoped
+                      search shows its own panel under that section's header. */}
+                  {!foundSection && renderFoundPanel()}
                   {/* Quick generate: one tile per variation */}
                   <div style={{ border: '1px dashed var(--accent)', borderRadius: 12, padding: 10, marginBottom: 12, background: 'var(--brand-soft)' }}>
                     <div style={{ fontWeight: 700, fontSize: 'var(--fs-base)', marginBottom: 6 }}>⚡ Quick generate — a tile per variation</div>
@@ -3187,6 +3219,7 @@ export default function Admin({ onExit }) {
                             {secName} · {secCount} {secCount === 1 ? 'tile' : 'tiles'} {secCollapsed ? '▼' : '▲'}
                           </button>
                           <button type="button" className="link" title="Rename this section" onClick={() => renameSection(secName)} style={{ fontSize: 'var(--fs-sm)' }}>✏️ Rename</button>
+                          <button type="button" className="link" title={`Find new Square items in ${secName} and add them here`} disabled={syncBusy} onClick={() => syncBuilder(secName)} style={{ fontSize: 'var(--fs-sm)' }}>{syncBusy && syncSection === secName ? '🔍 Searching…' : '🔍 Find new items'}</button>
                           {secSel.length >= 2 && (
                             <button className="btn" disabled={!secCanCombine} title={secCanCombine ? 'Combine the selected tiles (same product → one size toggle)' : 'Combine needs tiles from the SAME product'}
                               onClick={() => combinePresets(secSel.map((x) => x.id))} style={{ padding: '5px 10px', fontSize: 'var(--fs-sm)', opacity: secCanCombine ? 1 : 0.5 }}>⛓ Combine ({secSel.length})</button>
@@ -3231,6 +3264,8 @@ export default function Admin({ onExit }) {
                           <button className="link" title="Feature banner for this section" onClick={() => setBannerOpen((x) => ({ ...x, [secName]: !x[secName] }))}
                             style={{ fontSize: 'var(--fs-sm)', color: presetSectionNav[secName]?.banner?.on ? 'var(--accent)' : 'var(--muted)', fontWeight: presetSectionNav[secName]?.banner?.on ? 700 : 400 }}>🎯 Banner</button>
                         </div>
+                        {/* Section-scoped "find new items" results appear right here. */}
+                        {foundSection === secName && renderFoundPanel()}
                         {bannerOpen[secName] && (() => {
                           const bn = presetSectionNav[secName]?.banner || {};
                           // Read the LATEST banner from state (not the closed-over `bn`) so an
