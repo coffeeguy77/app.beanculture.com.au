@@ -304,6 +304,9 @@ export default function Admin({ onExit }) {
   const [srcCat, setSrcCat] = useState({});       // picker id -> category filter
   const [genItemId, setGenItemId] = useState(''); // quick-generate: chosen source item
   const [genSelected, setGenSelected] = useState(() => new Set()); // quick-generate: multi-select item ids
+  const [genExpand, setGenExpand] = useState(() => new Set());     // quick-generate: item ids expanded to show their dishes
+  const [genVarSel, setGenVarSel] = useState(() => new Set());     // quick-generate: picked individual dishes, keyed `itemId::variationId`
+  const [genVarBusy, setGenVarBusy] = useState('');                // item id whose dishes are loading
   const [combineSel, setCombineSel] = useState(() => new Set()); // preset ids selected to combine
   const [syncBusy, setSyncBusy] = useState(false); // product-builder sync running
   const [newFound, setNewFound] = useState([]);    // items/sizes in Square not on the menu yet (sync "find new items")
@@ -1883,23 +1886,37 @@ export default function Admin({ onExit }) {
   // Quick generate: one preset per variation of the chosen item (locked to that
   // variation, no options yet — tweak/duplicate after).
   async function generatePresets() {
-    const ids = [...genSelected];
+    // An item is "included" if its box is ticked OR you picked specific dishes on it.
+    const varByItem = {};
+    for (const key of genVarSel) { const [iid, vid] = key.split('::'); (varByItem[iid] = varByItem[iid] || new Set()).add(vid); }
+    const ids = [...new Set([...genSelected, ...Object.keys(varByItem)])];
     if (!ids.length) return;
     setGenBusy(true);
     try {
       const section = (genSection || '').trim() || 'Specials';
-      const made = [];
+      // Dishes already on a tile anywhere — never generate a duplicate for these.
+      const coveredVars = new Set();
+      for (const p of presets) presetVids(p).forEach((v) => v && coveredVars.add(v));
+      const made = []; let skippedDup = 0;
       for (const id of ids) {
         const cfg = await ensureItemConfig(id);
         if (!cfg || !cfg.variations.length) continue;
+        // If you picked specific dishes on this item, generate only those; otherwise all.
+        const pick = varByItem[id];
+        const vars = pick ? cfg.variations.filter((v) => pick.has(v.id)) : cfg.variations;
         const multi = cfg.variations.length > 1;
-        for (const v of cfg.variations) {
+        for (const v of vars) {
+          if (coveredVars.has(v.id)) { skippedDup++; continue; } // already on the menu
+          coveredVars.add(v.id);
           const nm = (v.name && v.name.trim()) ? (multi && !v.name.toLowerCase().includes(cfg.name.toLowerCase()) ? `${cfg.name} ${v.name}` : v.name) : cfg.name;
           made.push({ id: newPresetId(), name: nm, section, sourceItemId: id, variationId: v.id, groups: {}, showImages: true });
         }
       }
       if (made.length) setPresets((list) => [...list, ...made]);
-      setGenSelected(new Set());
+      setGenSelected(new Set()); setGenVarSel(new Set()); setGenExpand(new Set());
+      setSyncMsg(made.length
+        ? `Added ${made.length} tile(s) to ${section}${skippedDup ? ` (skipped ${skippedDup} already on the menu)` : ''}. Press Save changes to keep them.`
+        : (skippedDup ? `Those dishes are already on your menu — nothing to add.` : 'Nothing to add.'));
     } finally { setGenBusy(false); }
   }
   // Multi-select source picker for the generator (tick items / select all).
@@ -1920,7 +1937,27 @@ export default function Admin({ onExit }) {
       if (allSelected) list.forEach((p) => next.delete(p.id)); else list.forEach((p) => next.add(p.id));
       return next;
     });
-    const toggleOne = (id) => setGenSelected((prev) => { const n = new Set(prev); if (n.has(id)) n.delete(id); else n.add(id); return n; });
+    // Ticking the whole item = all its dishes; clears any single-dish picks on it.
+    const toggleOne = (id) => {
+      setGenSelected((prev) => { const n = new Set(prev); if (n.has(id)) n.delete(id); else n.add(id); return n; });
+      setGenVarSel((prev) => { const n = new Set(prev); [...n].forEach((k) => { if (k.startsWith(id + '::')) n.delete(k); }); return n; });
+    };
+    // Expand an item to reveal its individual dishes (loads them from Square once).
+    const toggleExpand = async (id) => {
+      const willOpen = !genExpand.has(id);
+      setGenExpand((prev) => { const n = new Set(prev); n.has(id) ? n.delete(id) : n.add(id); return n; });
+      if (willOpen && !itemConfigs[id]) { setGenVarBusy(id); try { await ensureItemConfig(id); } finally { setGenVarBusy(''); } }
+    };
+    // Pick a single dish: it's "granular", so untick the whole-item box for it.
+    const toggleVar = (iid, vid) => {
+      const key = iid + '::' + vid;
+      setGenVarSel((prev) => { const n = new Set(prev); n.has(key) ? n.delete(key) : n.add(key); return n; });
+      setGenSelected((prev) => { if (!prev.has(iid)) return prev; const n = new Set(prev); n.delete(iid); return n; });
+    };
+    // Dishes already on a tile anywhere — shown as "on menu" and not re-addable here.
+    const coveredVars = new Set();
+    for (const pp of presets) presetVids(pp).forEach((v) => v && coveredVars.add(v));
+    const picksFor = (id) => [...genVarSel].filter((k) => k.startsWith(id + '::')).length;
     return (
       <div>
         <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 6 }}>
@@ -1938,24 +1975,46 @@ export default function Admin({ onExit }) {
           <>
             <div style={{ display: 'flex', gap: 12, alignItems: 'center', marginBottom: 4 }}>
               <button className="link" onClick={toggleAll}>{allSelected ? 'Clear all' : `Select all (${list.length})`}</button>
-              {genSelected.size > 0 && <span className="muted" style={{ fontSize: 'var(--fs-sm)' }}>{genSelected.size} selected</span>}
+              {(genSelected.size > 0 || genVarSel.size > 0) && <span className="muted" style={{ fontSize: 'var(--fs-sm)' }}>{genSelected.size ? `${genSelected.size} item(s)` : ''}{genSelected.size && genVarSel.size ? ' + ' : ''}{genVarSel.size ? `${genVarSel.size} dish(es)` : ''} selected</span>}
             </div>
             <div style={{ maxHeight: 240, overflowY: 'auto', border: '1px solid var(--line)', borderRadius: 8 }}>
               {allProducts.length === 0 && <p className="muted" style={{ fontSize: 'var(--fs-sm)', padding: 8 }}>Loading items…</p>}
               {list.length === 0 && allProducts.length > 0 && <p className="muted" style={{ fontSize: 'var(--fs-sm)', padding: 8 }}>No matching items.</p>}
               {list.map((p) => {
                 const cats = p.categories || (p.category ? [p.category] : []);
+                const expanded = genExpand.has(p.id);
+                const cfg = itemConfigs[p.id];
+                const nPick = picksFor(p.id);
                 return (
-                  <label key={p.id} style={{ display: 'flex', width: '100%', gap: 8, alignItems: 'center', padding: '6px 8px', borderBottom: '1px solid var(--line)', cursor: 'pointer' }}>
-                    <input type="checkbox" checked={genSelected.has(p.id)} onChange={() => toggleOne(p.id)} />
-                    {p.image
-                      ? <img src={p.image} alt="" style={{ width: 30, height: 30, borderRadius: 6, objectFit: 'cover', flex: 'none' }} />
-                      : <span style={{ width: 30, height: 30, borderRadius: 6, background: 'var(--brand-soft)', flex: 'none', display: 'grid', placeItems: 'center', fontSize: 'var(--fs-md)' }}>🍽️</span>}
-                    <span style={{ flex: 1, minWidth: 0 }}>
-                      <span style={{ fontSize: 'var(--fs-md)', display: 'block' }}>{p.name}</span>
-                      {cats.length ? <span className="muted" style={{ fontSize: 'var(--fs-xs)' }}>{cats.join(' · ')}</span> : null}
-                    </span>
-                  </label>
+                  <div key={p.id} style={{ borderBottom: '1px solid var(--line)' }}>
+                    <div style={{ display: 'flex', width: '100%', gap: 8, alignItems: 'center', padding: '6px 8px' }}>
+                      <input type="checkbox" checked={genSelected.has(p.id)} onChange={() => toggleOne(p.id)} style={{ cursor: 'pointer' }} />
+                      {p.image
+                        ? <img src={p.image} alt="" style={{ width: 30, height: 30, borderRadius: 6, objectFit: 'cover', flex: 'none' }} />
+                        : <span style={{ width: 30, height: 30, borderRadius: 6, background: 'var(--brand-soft)', flex: 'none', display: 'grid', placeItems: 'center', fontSize: 'var(--fs-md)' }}>🍽️</span>}
+                      <span style={{ flex: 1, minWidth: 0, cursor: 'pointer' }} onClick={() => toggleOne(p.id)}>
+                        <span style={{ fontSize: 'var(--fs-md)', display: 'block' }}>{p.name}{nPick ? <span style={{ color: 'var(--accent)' }}> · {nPick} dish{nPick > 1 ? 'es' : ''} picked</span> : null}</span>
+                        {cats.length ? <span className="muted" style={{ fontSize: 'var(--fs-xs)' }}>{cats.join(' · ')}</span> : null}
+                      </span>
+                      <button type="button" className="link" style={{ fontSize: 'var(--fs-sm)', flex: 'none' }} onClick={() => toggleExpand(p.id)}>{expanded ? 'Hide dishes' : 'Pick dishes'}</button>
+                    </div>
+                    {expanded && (
+                      <div style={{ padding: '2px 8px 8px 46px', background: 'var(--brand-soft)' }}>
+                        {genVarBusy === p.id && !cfg ? <p className="muted" style={{ fontSize: 'var(--fs-sm)', margin: '4px 0' }}>Loading dishes…</p> : null}
+                        {cfg && (cfg.variations || []).length === 0 ? <p className="muted" style={{ fontSize: 'var(--fs-sm)', margin: '4px 0' }}>No priced dishes on this item.</p> : null}
+                        {cfg && (cfg.variations || []).map((v) => {
+                          const on = coveredVars.has(v.id);
+                          const key = p.id + '::' + v.id;
+                          return (
+                            <label key={v.id} style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 'var(--fs-sm)', padding: '3px 0', cursor: on ? 'default' : 'pointer', opacity: on ? 0.55 : 1 }}>
+                              <input type="checkbox" disabled={on} checked={!on && genVarSel.has(key)} onChange={() => toggleVar(p.id, v.id)} />
+                              <span>{(v.name && v.name.trim()) || cfg.name}{on ? <span className="muted"> · already on menu</span> : null}</span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
                 );
               })}
             </div>
@@ -3202,7 +3261,7 @@ export default function Admin({ onExit }) {
                   {/* Quick generate: one tile per variation */}
                   <div style={{ border: '1px dashed var(--accent)', borderRadius: 12, padding: 10, marginBottom: 12, background: 'var(--brand-soft)' }}>
                     <div style={{ fontWeight: 700, fontSize: 'var(--fs-base)', marginBottom: 6 }}>⚡ Quick generate — a tile per variation</div>
-                    <p className="muted" style={{ fontSize: 'var(--fs-sm)', marginTop: 0 }}>Choose a category or search, tick the items (or Select all), then generate a preset for every variation of each. Tweak options or duplicate after.</p>
+                    <p className="muted" style={{ fontSize: 'var(--fs-sm)', marginTop: 0 }}>Choose a category or search, then tick a whole item for all its dishes — or press <strong>Pick dishes</strong> to add just the ones you want (e.g. only the Pulled Pork Burger). Dishes already on your menu are marked and skipped, so you won't get duplicates. Tweak options or duplicate after.</p>
                     {renderGenPicker()}
                     <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'flex-end', marginTop: 8 }}>
                       <label style={{ display: 'grid', gap: 4, flex: '1 1 180px' }}>
@@ -3210,8 +3269,8 @@ export default function Admin({ onExit }) {
                         <input value={genSection} onChange={(e) => setGenSection(e.target.value)} placeholder="e.g. Breakfast"
                           style={{ padding: 8, borderRadius: 10, border: '1px solid var(--line)' }} />
                       </label>
-                      <button className="btn" disabled={!genSelected.size || genBusy} onClick={generatePresets}
-                        style={{ opacity: !genSelected.size || genBusy ? 0.5 : 1 }}>{genBusy ? 'Generating…' : `Generate tiles${genSelected.size ? ` (${genSelected.size})` : ''}`}</button>
+                      <button className="btn" disabled={(!genSelected.size && !genVarSel.size) || genBusy} onClick={generatePresets}
+                        style={{ opacity: (!genSelected.size && !genVarSel.size) || genBusy ? 0.5 : 1 }}>{genBusy ? 'Generating…' : `Generate tiles${(genSelected.size + genVarSel.size) ? ` (${genSelected.size + genVarSel.size})` : ''}`}</button>
                     </div>
                     {renderSectionChips(genSection, setGenSection)}
                   </div>
